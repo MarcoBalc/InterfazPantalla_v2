@@ -1,0 +1,4 @@
+# En la Raspberry (venv creado con --system-site-packages):
+#   sudo apt install python3-pyqt5 python3-gpiozero python3-lgpio python3-serial
+# o bien, solo pyserial con pip dentro del venv:
+pyserial
