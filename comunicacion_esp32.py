@@ -1,5 +1,5 @@
 """
-Comunicación Raspberry Pi -> ESP32 por UART (pines RX / TX).
+Comunicación Raspberry Pi <-> ESP32 por UART (pines RX / TX).
 
 Cableado:  Pi GPIO14 (TX, pin 8)  ->  ESP32 GPIO16 (RX2)
            Pi GPIO15 (RX, pin 10) <-  ESP32 GPIO17 (TX2)
@@ -7,14 +7,20 @@ Cableado:  Pi GPIO14 (TX, pin 8)  ->  ESP32 GPIO16 (RX2)
 
 Protocolo (texto, una trama por línea, estilo NMEA con checksum XOR):
 
-    Pi  -> ESP32:   $CFG,SIS=120,DIA=80,PAM=93,FC=75,MODO=0,ONDA=100,ALT=3750*5C\\n
-    ESP32 -> Pi:    $ACK,CFG*XX\\n          (recibido y válido)
-                    $NAK,CHK*XX\\n          (checksum incorrecto -> la Pi reintenta)
-                    $NAK,RANGO*XX\\n        (algún valor fuera de rango)
-                    $NAK,CMD*XX\\n          (comando desconocido)
+    $cuerpo*XX\\n      XX = XOR de todos los caracteres del cuerpo, 2 dígitos hexadecimales
 
-    El checksum son 2 dígitos hexadecimales: XOR de todos los caracteres
-    entre '$' y '*' (sin incluirlos).
+    Pi -> ESP32
+        $CFG,SIS=120,DIA=80,PAM=93,FC=75,MODO=0,ONDA=100,ALT=3750*68    configuración (Guardar)
+        $GRAF,START*XX      empezar la captura de presión (30 s)
+        $GRAF,STOP*XX       abortar la captura
+
+    ESP32 -> Pi
+        $ACK,CFG*27 | $ACK,GRAF,SIM*XX | $ACK,GRAF,REAL*XX | $ACK,GRAF,STOP*XX
+        $NAK,CHK*XX         checksum incorrecto -> la Pi reintenta
+        $NAK,RANGO*XX       algún valor fuera de rango
+        $NAK,CMD*XX         comando desconocido
+        $P,<t_ms>,<mmHg>*XX una muestra de presión (50 por segundo)
+        $GRAF,END*XX        la captura terminó (30 s)
 """
 import os
 import threading
@@ -31,8 +37,10 @@ PUERTO = os.environ.get("CEAA_PUERTO", "/dev/serial0")
 BAUDIOS = 115200
 TIMEOUT_ACK = 1.0            # segundos esperando la respuesta del ESP32
 REINTENTOS = 3
+DURACION_GRAFICA = 30.0      # segundos que dura una captura
+SIN_DATOS_MAX = 2.0          # si durante la captura pasan 2 s sin muestras, se da por perdida la comunicación
 
-# Orden fijo de los campos en la trama
+# Orden fijo de los campos en la trama de configuración
 CLAVES = ("SIS", "DIA", "PAM", "FC", "MODO", "ONDA", "ALT")
 
 
@@ -45,11 +53,15 @@ def checksum(texto):
     return f"{valor:02X}"
 
 
-def armar_trama(config):
-    """Convierte un dict {'SIS': 120, ...} en la línea completa lista para enviar."""
-    campos = [f"{clave}={int(config[clave])}" for clave in CLAVES if clave in config]
-    cuerpo = "CFG," + ",".join(campos)
+def armar_comando(cuerpo):
+    """'GRAF,START' -> '$GRAF,START*XX\\n'"""
     return f"${cuerpo}*{checksum(cuerpo)}\n"
+
+
+def armar_trama(config):
+    """Convierte un dict {'SIS': 120, ...} en la línea de configuración lista para enviar."""
+    campos = [f"{clave}={int(config[clave])}" for clave in CLAVES if clave in config]
+    return armar_comando("CFG," + ",".join(campos))
 
 
 def leer_trama(linea):
@@ -69,31 +81,67 @@ def leer_trama(linea):
 # ------------------------------------------------------------------- enlace
 class EnlaceESP32(QObject):
     """
-    Envía la configuración al ESP32 sin congelar la interfaz: el envío y la
-    espera del ACK se hacen en un hilo, y el resultado vuelve por la señal
-    `resultado(ok, mensaje)`.
+    Habla con el ESP32 sin congelar la interfaz: todo el trabajo con el puerto serie se hace en
+    hilos, y los resultados vuelven por señales de Qt.
+
+    Configuración (botón Guardar):
+        enviar_configuracion(dict)  ->  resultado(ok, mensaje)
+
+    Gráfica de presión (30 s):
+        iniciar_grafica()           ->  grafica_iniciada(modo)   modo = 'SIM' o 'REAL'
+                                        grafica_muestra(t_s, mmHg)   (50 por segundo)
+                                        grafica_terminada(completa)  True = llegaron los 30 s
+                                        grafica_error(mensaje)
+        detener_grafica()           aborta la captura
     """
     resultado = pyqtSignal(bool, str)
+    grafica_iniciada = pyqtSignal(str)
+    grafica_muestra = pyqtSignal(float, float)
+    grafica_terminada = pyqtSignal(bool)
+    grafica_error = pyqtSignal(str)
 
     def __init__(self, puerto=None):
         super().__init__()
         self.puerto = puerto or PUERTO
         self._serial = None
-        self._ocupado = False
+        self._rx = b""                     # bytes recibidos que aún no forman una línea completa
+        self._ocupado = False              # enviando configuración
+        self._capturando = False           # capturando la gráfica
+        self._parar = threading.Event()
 
+    # ------------------------------------------------------------ API (hilo principal)
     def enviar_configuracion(self, config):
+        if self._capturando:
+            self.resultado.emit(False, "Captura de gráfica en curso")
+            return
         if self._ocupado:
             return
         self._ocupado = True
-        hilo = threading.Thread(target=self._enviar, args=(config,), daemon=True)
-        hilo.start()
+        threading.Thread(target=self._enviar, args=(config,), daemon=True).start()
 
-    # --- todo lo de abajo corre en el hilo ---
+    def iniciar_grafica(self):
+        if self._ocupado:
+            self.grafica_error.emit("Enviando configuración, espera un momento")
+            return
+        if self._capturando:
+            return
+        self._capturando = True
+        self._parar.clear()
+        threading.Thread(target=self._capturar, daemon=True).start()
+
+    def detener_grafica(self):
+        self._parar.set()
+
+    @property
+    def capturando(self):
+        return self._capturando
+
+    # ------------------------------------------------------------ puerto serie (en hilos)
     def _abrir(self):
         if serial is None:
             raise RuntimeError("Falta pyserial")
         if self._serial is None or not self._serial.is_open:
-            self._serial = serial.Serial(self.puerto, BAUDIOS, timeout=0.1)
+            self._serial = serial.Serial(self.puerto, BAUDIOS, timeout=0.05)
 
     def _cerrar(self):
         try:
@@ -102,52 +150,128 @@ class EnlaceESP32(QObject):
         except Exception:
             pass
         self._serial = None
+        self._rx = b""
+
+    def _vaciar_entrada(self):
+        self._serial.reset_input_buffer()
+        self._rx = b""
+
+    def _siguiente_linea(self, espera):
+        """Siguiente línea completa recibida, o None si pasan `espera` segundos sin completarse una."""
+        limite = time.monotonic() + espera
+        while True:
+            fin = self._rx.find(b"\n")
+            if fin >= 0:
+                linea, self._rx = self._rx[:fin], self._rx[fin + 1:]
+                return linea.decode("ascii", errors="ignore")
+            if time.monotonic() >= limite:
+                return None
+            self._rx += self._serial.read(max(1, self._serial.in_waiting))
 
     def _esperar_respuesta(self):
         """Lee líneas hasta recibir ACK/NAK válido o agotar el tiempo. Devuelve el cuerpo o None."""
         limite = time.monotonic() + TIMEOUT_ACK
         while time.monotonic() < limite:
-            linea = self._serial.readline()
-            if not linea:
-                continue
-            cuerpo = leer_trama(linea.decode("ascii", errors="ignore"))
+            linea = self._siguiente_linea(limite - time.monotonic())
+            if linea is None:
+                break
+            cuerpo = leer_trama(linea)
             if cuerpo and (cuerpo.startswith("ACK") or cuerpo.startswith("NAK")):
                 return cuerpo
         return None
 
+    def _pedir(self, trama):
+        """Envía una trama y reintenta si hace falta. Devuelve (cuerpo_de_respuesta, error)."""
+        error = "Sin respuesta del ESP32"
+        for _ in range(REINTENTOS):
+            self._vaciar_entrada()
+            self._serial.write(trama.encode("ascii"))
+            self._serial.flush()
+            respuesta = self._esperar_respuesta()
+            if respuesta is None:
+                error = "Sin respuesta del ESP32"
+            elif respuesta.startswith("ACK"):
+                return respuesta, None
+            elif respuesta == "NAK,CHK":
+                error = "ESP32 reportó error de checksum"       # reintenta
+            else:
+                return None, f"ESP32 rechazó el comando ({respuesta})"
+        return None, error
+
     def _enviar(self, config):
         try:
-            trama = armar_trama(config)
             try:
                 self._abrir()
             except Exception as error:
                 self._cerrar()
                 self.resultado.emit(False, f"Sin puerto serie ({error})")
                 return
-
-            ultimo_error = "Sin respuesta del ESP32"
-            for intento in range(REINTENTOS):
-                try:
-                    self._serial.reset_input_buffer()
-                    self._serial.write(trama.encode("ascii"))
-                    self._serial.flush()
-                    respuesta = self._esperar_respuesta()
-                except Exception as error:
-                    self._cerrar()
-                    self.resultado.emit(False, f"Error serie ({error})")
-                    return
-
-                if respuesta is None:
-                    ultimo_error = "Sin respuesta del ESP32"
-                elif respuesta.startswith("ACK"):
-                    self.resultado.emit(True, "Configuración recibida por el ESP32")
-                    return
-                elif respuesta == "NAK,CHK":
-                    ultimo_error = "ESP32 reportó error de checksum"     # reintenta
-                else:
-                    self.resultado.emit(False, f"ESP32 rechazó la configuración ({respuesta})")
-                    return
-
-            self.resultado.emit(False, ultimo_error)
+            try:
+                respuesta, error = self._pedir(armar_trama(config))
+            except Exception as error:
+                self._cerrar()
+                self.resultado.emit(False, f"Error serie ({error})")
+                return
+            if respuesta:
+                self.resultado.emit(True, "Configuración recibida por el ESP32")
+            else:
+                self.resultado.emit(False, error)
         finally:
             self._ocupado = False
+
+    def _capturar(self):
+        try:
+            try:
+                self._abrir()
+            except Exception as error:
+                self._cerrar()
+                self.grafica_error.emit(f"Sin puerto serie ({error})")
+                return
+            try:
+                respuesta, error = self._pedir(armar_comando("GRAF,START"))
+                if not respuesta:
+                    self.grafica_error.emit(error)
+                    return
+                partes = respuesta.split(",")
+                self.grafica_iniciada.emit(partes[2] if len(partes) > 2 else "REAL")
+
+                inicio = time.monotonic()
+                ultimo_dato = inicio
+                terminada = False
+                while not self._parar.is_set():
+                    ahora = time.monotonic()
+                    if ahora - inicio > DURACION_GRAFICA + 5:
+                        break
+                    linea = self._siguiente_linea(0.1)
+                    if linea is None:
+                        if ahora - ultimo_dato > SIN_DATOS_MAX:
+                            self.grafica_error.emit("Se perdió la comunicación con el ESP32")
+                            return
+                        continue
+                    cuerpo = leer_trama(linea)
+                    if cuerpo is None:
+                        continue                      # trama dañada: se descarta esa muestra
+                    ultimo_dato = ahora
+                    if cuerpo.startswith("P,"):
+                        try:
+                            _, t_ms, mmhg = cuerpo.split(",")
+                            self.grafica_muestra.emit(int(t_ms) / 1000.0, float(mmhg))
+                        except ValueError:
+                            continue
+                    elif cuerpo == "GRAF,END":
+                        terminada = True
+                        break
+
+                if self._parar.is_set():
+                    self._serial.write(armar_comando("GRAF,STOP").encode("ascii"))
+                    self._serial.flush()
+                    self.grafica_terminada.emit(False)
+                elif terminada:
+                    self.grafica_terminada.emit(True)
+                else:
+                    self.grafica_error.emit("La captura no terminó a tiempo")
+            except Exception as error:
+                self._cerrar()
+                self.grafica_error.emit(f"Error serie ({error})")
+        finally:
+            self._capturando = False

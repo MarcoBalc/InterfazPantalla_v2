@@ -6,6 +6,7 @@ from pantallas.ensayos import PantallaEnsayos
 from pantallas.ensayo_fuga import PantallaFuga
 from pantallas.manometro import PantallaManometro
 from pantallas.compensacion import PantallaCompensacion
+from pantallas.grafica import PantallaGrafica
 from comunicacion_esp32 import EnlaceESP32
 
 # Teclas del teclado -> misma "letra" que mandan los botones físicos (útil para probar en el PC)
@@ -39,6 +40,8 @@ class VentanaPrincipal(QWidget):
         self.stack.addWidget(PantallaFuga(self.cambiar_pantalla))          # índice 3
         self.stack.addWidget(PantallaManometro(self.cambiar_pantalla))     # índice 4
         self.stack.addWidget(self.pantalla_compensacion)                   # índice 5
+        self.stack.addWidget(PantallaGrafica(                              # índice 6
+            self.cambiar_pantalla, enlace=self.enlace_esp32))
 
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)

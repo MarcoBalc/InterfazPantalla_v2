@@ -71,10 +71,14 @@ class PantallaSimulacion(QWidget):
         boton_compensacion = crear_boton_nav("Compensación")
         boton_compensacion.clicked.connect(lambda: self.cambiar_pantalla(5))
 
+        boton_grafica = crear_boton_nav("Gráfica")
+        boton_grafica.clicked.connect(lambda: self.cambiar_pantalla(6))
+
         fila_botones.addWidget(self.boton_guardar)
         fila_botones.addWidget(boton_inicio)
         fila_botones.addWidget(boton_ensayos)
         fila_botones.addWidget(boton_compensacion)
+        fila_botones.addWidget(boton_grafica)
 
         layout_general.addLayout(fila_botones)
         self.setLayout(layout_general)
@@ -83,7 +87,7 @@ class PantallaSimulacion(QWidget):
         self.elementos_foco = [
             self.tarjeta_sistolica, self.tarjeta_diastolica, self.tarjeta_fc,
             self.tarjeta_modo, self.tarjeta_onda,
-            self.boton_guardar, boton_inicio, boton_ensayos, boton_compensacion
+            self.boton_guardar, boton_inicio, boton_ensayos, boton_compensacion, boton_grafica
         ]
         self.indice_foco = 0
 
